@@ -1,4 +1,4 @@
-import freqJson from '../data/wordFreq.json';
+import freqJson from '../data/wordFreq.json' with { type: 'json' };
 
 interface WordFreqPayload {
   totalTokens: number;
