@@ -1,44 +1,44 @@
 import { useState } from 'react';
 import { KeyRound, Mail, User, X } from 'lucide-react';
-import { api } from '../lib/api.js';
-import { supabase } from '../lib/supabase.js';
+import { api, setStoredToken, type AuthUser } from '../lib/api.js';
 import { BrandLogo } from './BrandLogo.tsx';
 
-type AuthMode = 'login' | 'register' | 'otp' | 'reset';
+type AuthMode = 'login' | 'register';
 
 interface AuthGateProps {
+  onSuccess: (user: AuthUser) => void;
   onClose?: () => void;
   onContinueAsGuest?: () => void;
   promptHint?: string | null;
 }
 
-export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGateProps) {
+export function AuthGate({
+  onSuccess,
+  onClose,
+  onContinueAsGuest,
+  promptHint,
+}: AuthGateProps) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [username, setUsername] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [otpToken, setOtpToken] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setMessage(null);
+    setErrorMsg(null);
     setBusy(true);
 
     try {
       if (mode === 'login') {
         const cleanId = identifier.trim();
         if (!cleanId) throw new Error('请输入用户名或邮箱地址');
-        const { session } = await api.loginWithIdentifier(cleanId, password);
-        const { error } = await supabase.auth.setSession({
-          access_token: session.access_token,
-          refresh_token: session.refresh_token,
-        });
-        if (error) throw error;
-      } else if (mode === 'register') {
+        const res = await api.login(cleanId, password);
+        setStoredToken(res.token);
+        onSuccess(res.user);
+      } else {
         const cleanUsername = username.trim();
         const cleanEmail = email.trim().toLowerCase();
         if (
@@ -53,61 +53,19 @@ export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGatePro
 
         const availability = await api.checkUsername(cleanUsername);
         if (!availability.available) {
-          throw new Error(availability.error ?? '该用户名已被使用，请更换其他用户名');
+          throw new Error(availability.error ?? '该用户名已被占用，请更换其他用户名');
         }
 
-        const { data, error } = await supabase.auth.signUp({
+        const res = await api.register({
+          username: cleanUsername,
           email: cleanEmail,
           password,
-          options: {
-            emailRedirectTo: window.location.origin,
-            data: { username: cleanUsername },
-          },
         });
-        if (error) throw error;
-
-        if (!data.session) {
-          setMessage({
-            type: 'info',
-            text: `验证邮件已发送至 ${cleanEmail}，请点击邮件链接完成验证后登录。`,
-          });
-        }
-      } else if (mode === 'reset') {
-        const cleanId = identifier.trim();
-        if (!cleanId) throw new Error('请输入要重置密码的用户名或邮箱');
-        const res = await api.requestPasswordReset(cleanId, window.location.origin);
-        setMessage({
-          type: 'info',
-          text: res.usedEmailInput
-            ? `重置密码邮件已发送至 ${cleanId}，请查收邮件。`
-            : '重置密码邮件已发送至该账号绑定的邮箱，请查收。',
-        });
-      } else {
-        const cleanId = identifier.trim();
-        if (!cleanId) throw new Error('请输入用户名或邮箱地址');
-        if (!otpSent) {
-          const res = await api.sendAuthOtp(cleanId, window.location.origin);
-          setOtpSent(true);
-          setMessage({
-            type: 'info',
-            text: res.usedEmailInput
-              ? `验证码已发送至 ${cleanId}，请输入邮件中的验证码或直接点击邮件链接登录。`
-              : '验证码已发送至该账号绑定邮箱，请查收。',
-          });
-        } else {
-          const { session } = await api.verifyAuthOtp(cleanId, otpToken.trim());
-          const { error } = await supabase.auth.setSession({
-            access_token: session.access_token,
-            refresh_token: session.refresh_token,
-          });
-          if (error) throw error;
-        }
+        setStoredToken(res.token);
+        onSuccess(res.user);
       }
     } catch (err) {
-      setMessage({
-        type: 'error',
-        text: err instanceof Error ? err.message : '操作失败，请检查输入后重试',
-      });
+      setErrorMsg(err instanceof Error ? err.message : '操作失败，请检查输入后重试');
     } finally {
       setBusy(false);
     }
@@ -137,7 +95,7 @@ export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGatePro
           <BrandLogo className="mx-auto h-14 w-14 drop-shadow-md" />
           <h2 className="mt-3 text-xl font-bold tracking-tight">L-Scale 阅读能力测评</h2>
           <p className="mt-1 text-xs text-indigo-200">
-            登录以云端保存测评报告，跨手机 / iPad / 电脑同步成长轨迹
+            登录或注册后即可在云端保存报告，跨手机 / iPad / 电脑同步
           </p>
         </div>
 
@@ -147,21 +105,19 @@ export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGatePro
           </div>
         )}
 
-        <div className="grid grid-cols-3 border-b border-slate-100 bg-slate-50/70 text-xs font-semibold">
+        <div className="grid grid-cols-2 border-b border-slate-100 bg-slate-50/70 text-xs font-semibold">
           {[
             { id: 'login' as const, label: '账号登录' },
-            { id: 'register' as const, label: '注册账号' },
-            { id: 'otp' as const, label: '邮箱验证码' },
+            { id: 'register' as const, label: '新用户注册' },
           ].map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => {
                 setMode(item.id);
-                setMessage(null);
-                setOtpSent(false);
+                setErrorMsg(null);
               }}
-              className={`min-h-[44px] border-b-2 transition ${
+              className={`min-h-[46px] border-b-2 transition ${
                 mode === item.id
                   ? 'border-indigo-600 bg-white text-indigo-700'
                   : 'border-transparent text-slate-500 hover:text-indigo-600'
@@ -224,79 +180,27 @@ export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGatePro
             </div>
           )}
 
-          {(mode === 'login' || mode === 'register') && (
-            <div>
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-semibold text-slate-700">
-                  {mode === 'register' ? '设置密码（至少 6 位）' : '登录密码'}
-                </label>
-                {mode === 'login' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('reset');
-                      setMessage(null);
-                    }}
-                    className="text-xs font-medium text-indigo-600 hover:underline"
-                  >
-                    忘记密码？
-                  </button>
-                )}
-              </div>
-              <div className="relative mt-1.5">
-                <KeyRound className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  placeholder="至少 6 位字符"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="min-h-[44px] w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-indigo-600 focus:outline-none"
-                />
-              </div>
-            </div>
-          )}
-
-          {mode === 'reset' && (
-            <div className="flex items-center justify-between text-xs text-slate-500">
-              <span>将向注册邮箱发送重置链接</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('login');
-                  setMessage(null);
-                }}
-                className="font-medium text-indigo-600 hover:underline"
-              >
-                返回登录
-              </button>
-            </div>
-          )}
-
-          {mode === 'otp' && otpSent && (
-            <div>
-              <label className="block text-xs font-semibold text-slate-700">邮件验证码</label>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700">
+              {mode === 'register' ? '设置密码（至少 6 位）' : '登录密码'}
+            </label>
+            <div className="relative mt-1.5">
+              <KeyRound className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
               <input
-                type="text"
+                type="password"
                 required
-                placeholder="输入 6 位验证码"
-                value={otpToken}
-                onChange={(e) => setOtpToken(e.target.value)}
-                className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 px-3 py-2 text-center font-mono text-base tracking-widest focus:border-indigo-600 focus:outline-none"
+                minLength={6}
+                placeholder="至少 6 位字符"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="min-h-[44px] w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-indigo-600 focus:outline-none"
               />
             </div>
-          )}
+          </div>
 
-          {message && (
-            <div
-              className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
-                message.type === 'error'
-                  ? 'border border-rose-200 bg-rose-50 text-rose-700'
-                  : 'border border-indigo-200 bg-indigo-50 text-indigo-800'
-              }`}
-            >
-              {message.text}
+          {errorMsg && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-700">
+              {errorMsg}
             </div>
           )}
 
@@ -305,17 +209,7 @@ export function AuthGate({ onClose, onContinueAsGuest, promptHint }: AuthGatePro
             disabled={busy}
             className="min-h-[48px] w-full rounded-2xl bg-indigo-600 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
           >
-            {busy
-              ? '处理中...'
-              : mode === 'login'
-                ? '登录'
-                : mode === 'register'
-                  ? '创建账号'
-                  : mode === 'reset'
-                    ? '发送重置邮件'
-                    : otpSent
-                      ? '验证并登录'
-                      : '发送邮箱验证码'}
+            {busy ? '处理中...' : mode === 'login' ? '立即登录' : '注册并登录'}
           </button>
 
           {onContinueAsGuest && (

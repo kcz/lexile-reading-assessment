@@ -19,8 +19,14 @@ import { BrandLogo } from './components/BrandLogo.tsx';
 import { CatRunnerView } from './components/CatRunnerView.tsx';
 import { LandingView } from './components/LandingView.tsx';
 import { ReportView } from './components/ReportView.tsx';
-import { api, type ClientClozeItem, type CloudHistoryEntry } from './lib/api.js';
-import { supabase } from './lib/supabase.js';
+import {
+  api,
+  getStoredToken,
+  setStoredToken,
+  type AuthUser,
+  type ClientClozeItem,
+  type CloudHistoryEntry,
+} from './lib/api.js';
 
 type ActiveTab = 'assessment' | 'analyzer' | 'bookmap';
 
@@ -42,18 +48,12 @@ export default function App() {
   const [selectedTier, setSelectedTier] = useState<StartingTier>('elementary');
 
   // Auth state
-  const [userEmail, setUserEmail] = useState<string | null>(null);
-  const [userUsername, setUserUsername] = useState<string | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authHint, setAuthHint] = useState<string | null>(null);
-  const [recoveryPassword, setRecoveryPassword] = useState('');
-  const [showRecoveryModal, setShowRecoveryModal] = useState(false);
-  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const pendingStartTierRef = useRef<StartingTier | null>(null);
 
-  // Cloud vs local fallback mode
-  const [cloudAvailable, setCloudAvailable] = useState(true);
-  const [cloudNotice, setCloudNotice] = useState<string | null>(null);
+  // History state
   const [history, setHistory] = useState<CloudHistoryEntry[]>(loadLocalHistory);
 
   // Active assessment & report
@@ -70,47 +70,29 @@ export default function App() {
   async function refreshCloudHistory() {
     try {
       const { history: cloudRows } = await api.getHistory();
-      setCloudAvailable(true);
-      setCloudNotice(null);
       setHistory(cloudRows);
       if (cloudRows[0]?.report?.readerLexile) {
         setCalculatorReaderL(cloudRows[0].report.readerLexile);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      // If Supabase table isn't migrated yet, fall back gracefully to local storage
-      if (msg.includes('lscale_sessions') || msg.includes('schema cache')) {
-        setCloudAvailable(false);
-        setCloudNotice('云端数据表尚未初始化，已自动切换为本地保存模式。');
-        setHistory(loadLocalHistory());
-      }
+    } catch {
+      // Ignore transient load error
     }
   }
 
   async function startAssessmentForTier(tier: StartingTier, preferCloud: boolean) {
     setBusy(true);
     try {
-      if (preferCloud && cloudAvailable) {
-        try {
-          const res = await api.startSession(tier);
-          setActiveReport(null);
-          setSession(res.session);
-          setServerCurrentItem(res.currentItem);
-          setIsServerSession(true);
-          setActiveTab('assessment');
-          return;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '';
-          if (msg.includes('lscale_sessions') || msg.includes('schema cache')) {
-            setCloudAvailable(false);
-            setCloudNotice('云端数据表尚未初始化，本次测评将保存在本地浏览器。');
-          } else {
-            throw err;
-          }
-        }
+      if (preferCloud && user) {
+        const res = await api.startSession(tier);
+        setActiveReport(null);
+        setSession(res.session);
+        setServerCurrentItem(res.currentItem);
+        setIsServerSession(true);
+        setActiveTab('assessment');
+        return;
       }
 
-      // Local CAT engine fallback / guest mode
+      // Local CAT fallback / guest mode
       const seed = Date.now() % 100000;
       const newSession = createCatSession(
         CLOZE_ITEM_BANK,
@@ -132,66 +114,53 @@ export default function App() {
     }
   }
 
+  // Restore JWT session on mount
   useEffect(() => {
+    const token = getStoredToken();
+    if (!token) return;
     let mounted = true;
-    const syncSession = (
-      authSession: {
-        user: { id: string; email?: string; user_metadata?: Record<string, unknown> };
-      } | null,
-    ) => {
-      if (!mounted) return;
-      if (authSession) {
-        const metaUsername =
-          typeof authSession.user.user_metadata?.username === 'string'
-            ? authSession.user.user_metadata.username
-            : null;
-        setUserEmail(authSession.user.email ?? null);
-        setUserUsername(metaUsername);
-        setShowAuthModal(false);
-        setAuthHint(null);
-        refreshCloudHistory().then(() => {
-          if (pendingStartTierRef.current) {
-            const tier = pendingStartTierRef.current;
-            pendingStartTierRef.current = null;
-            startAssessmentForTier(tier, true);
-          }
-        });
-      } else {
-        setUserEmail(null);
-        setUserUsername(null);
-        setCloudNotice(null);
-        setHistory(loadLocalHistory());
-      }
-    };
-
-    supabase.auth.getSession().then(({ data: { session: s } }) => syncSession(s));
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, s) => {
-      syncSession(s);
-      if (event === 'PASSWORD_RECOVERY') {
-        setShowRecoveryModal(true);
-      }
-    });
-
+    api
+      .getMe()
+      .then(({ user: authedUser }) => {
+        if (!mounted) return;
+        setUser(authedUser);
+        refreshCloudHistory();
+      })
+      .catch(() => {
+        if (!mounted) return;
+        setStoredToken(null);
+        setUser(null);
+      });
     return () => {
       mounted = false;
-      subscription.unsubscribe();
     };
   }, []);
 
   useEffect(() => {
-    if (!userEmail || !cloudAvailable) {
+    if (!user) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(history));
       } catch {
-        // Ignore storage quota errors
+        // Ignore storage errors
       }
     }
-  }, [history, userEmail, cloudAvailable]);
+  }, [history, user]);
+
+  function handleAuthSuccess(authedUser: AuthUser) {
+    setUser(authedUser);
+    setShowAuthModal(false);
+    setAuthHint(null);
+    refreshCloudHistory().then(() => {
+      if (pendingStartTierRef.current) {
+        const tier = pendingStartTierRef.current;
+        pendingStartTierRef.current = null;
+        startAssessmentForTier(tier, true);
+      }
+    });
+  }
 
   function handleRequestStartTest() {
-    if (!userEmail) {
+    if (!user) {
       pendingStartTierRef.current = selectedTier;
       setAuthHint('登录后可云端同步你的测评报告，或点击下方直接本地试测');
       setShowAuthModal(true);
@@ -288,23 +257,13 @@ export default function App() {
     }
   }
 
-  async function handleSignOut() {
-    await supabase.auth.signOut();
+  function handleSignOut() {
+    setStoredToken(null);
+    setUser(null);
     setSession(null);
     setServerCurrentItem(null);
     setActiveReport(null);
-  }
-
-  async function handleUpdateRecoveredPassword(e: React.FormEvent) {
-    e.preventDefault();
-    setRecoveryNotice(null);
-    const { error } = await supabase.auth.updateUser({ password: recoveryPassword });
-    if (error) {
-      setRecoveryNotice(error.message);
-      return;
-    }
-    setRecoveryPassword('');
-    setShowRecoveryModal(false);
+    setHistory(loadLocalHistory());
   }
 
   const currentItem: ClientClozeItem | null = isServerSession
@@ -324,7 +283,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Top Navbar (Desktop + iPad + compact iPhone header) */}
+      {/* Top Navbar */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur pt-safe">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6 sm:py-3">
           <button
@@ -348,7 +307,6 @@ export default function App() {
             </div>
           </button>
 
-          {/* Desktop / iPad Navigation Pills */}
           <nav className="hidden items-center gap-1 md:flex">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -369,13 +327,12 @@ export default function App() {
             })}
           </nav>
 
-          {/* Auth Button / User Badge */}
           <div className="flex shrink-0 items-center gap-2">
-            {userEmail ? (
+            {user ? (
               <div className="flex items-center gap-1.5">
                 <div className="flex min-h-[38px] max-w-[140px] items-center gap-1.5 rounded-xl border border-indigo-100 bg-indigo-50/70 px-2.5 py-1 text-xs font-medium text-indigo-900 sm:max-w-[200px]">
                   <UserCheck className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
-                  <span className="truncate">{userUsername || userEmail.split('@')[0]}</span>
+                  <span className="truncate">{user.username || user.email.split('@')[0]}</span>
                 </div>
                 <button
                   type="button"
@@ -404,14 +361,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Optional Non-blocking Cloud Notice */}
-      {cloudNotice && (
-        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs text-amber-800">
-          {cloudNotice}
-        </div>
-      )}
-
-      {/* Main Content (leave bottom room for iPhone tab bar when visible) */}
       <main
         className={`mx-auto max-w-6xl px-4 py-5 sm:px-6 sm:py-7 ${
           isInActiveQuiz ? 'pb-8' : 'pb-24 md:pb-10'
@@ -453,10 +402,10 @@ export default function App() {
                 onViewReport={(entry) =>
                   setActiveReport({ report: entry.report, responses: entry.responses ?? [] })
                 }
-                onDeleteHistoryItem={userEmail && cloudAvailable ? handleDeleteCloudSession : undefined}
+                onDeleteHistoryItem={user ? handleDeleteCloudSession : undefined}
                 onClearLocalHistory={() => setHistory([])}
                 onOpenAnalyzer={() => setActiveTab('analyzer')}
-                isAuthed={Boolean(userEmail)}
+                isAuthed={Boolean(user)}
               />
             )}
           </>
@@ -469,14 +418,12 @@ export default function App() {
         {activeTab === 'bookmap' && <BookMapView latestReaderLexile={latestReaderL} />}
       </main>
 
-      {/* Footer */}
       <footer className="hidden border-t border-slate-200 bg-white py-6 text-center text-xs text-slate-500 md:block">
         <div className="mx-auto max-w-4xl px-4">
           L-Scale 为基于公开阅读测量方法论自研的类蓝思内部阅读指数，非 MetaMetrics® 官方认证 Lexile® 商标服务。
         </div>
       </footer>
 
-      {/* iPhone / Small Tablet Fixed Bottom Navigation Bar */}
       {!isInActiveQuiz && (
         <nav
           aria-label="主导航"
@@ -502,10 +449,10 @@ export default function App() {
         </nav>
       )}
 
-      {/* Auth Modal */}
       {showAuthModal && (
         <AuthGate
           promptHint={authHint}
+          onSuccess={handleAuthSuccess}
           onClose={() => {
             pendingStartTierRef.current = null;
             setShowAuthModal(false);
@@ -517,46 +464,6 @@ export default function App() {
             startAssessmentForTier(tier, false);
           }}
         />
-      )}
-
-      {/* Password Recovery Modal */}
-      {showRecoveryModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs">
-          <form
-            onSubmit={handleUpdateRecoveredPassword}
-            className="w-full max-w-sm space-y-4 rounded-3xl bg-white p-6 shadow-2xl"
-          >
-            <h3 className="text-lg font-bold text-slate-900">设置新密码</h3>
-            <p className="text-xs text-slate-500">请为你的 L-Scale 账号输入新的登录密码（至少 6 位）。</p>
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={recoveryPassword}
-              onChange={(e) => setRecoveryPassword(e.target.value)}
-              placeholder="输入新密码"
-              className="min-h-[44px] w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-600 focus:outline-none"
-            />
-            {recoveryNotice && (
-              <p className="text-xs text-rose-600">{recoveryNotice}</p>
-            )}
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowRecoveryModal(false)}
-                className="min-h-[42px] rounded-xl border border-slate-200 px-4 text-xs font-medium text-slate-600"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="min-h-[42px] rounded-xl bg-indigo-600 px-5 text-xs font-semibold text-white"
-              >
-                保存新密码
-              </button>
-            </div>
-          </form>
-        </div>
       )}
     </div>
   );

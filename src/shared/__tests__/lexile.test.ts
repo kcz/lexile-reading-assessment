@@ -18,7 +18,8 @@ import {
   itemFisherInformation,
   lexileForTargetComprehension,
 } from '../lexile/rasch.js';
-import { handleApiRequest } from '../../server/router.js';
+import { createMemoryStorage } from '../../worker/db.js';
+import { handleWorkerRequest } from '../../worker/router.js';
 
 describe('Word Frequency Corpus & Lemmatization', () => {
   it('loads 40,000 normalized English lemmas and orders frequency monotonically', () => {
@@ -234,29 +235,110 @@ describe('CAT Adaptive Engine (15-30 Items)', () => {
   });
 });
 
-describe('Vercel Serverless API Router & Auth Guards', () => {
+describe('Cloudflare Worker Router, Auth & Session Lifecycle', () => {
+  const jwtSecret = 'test-secret-key-for-vitest';
+
   it('returns healthy status from /api/health', async () => {
-    const res = await handleApiRequest({ method: 'GET', pathname: '/api/health' });
+    const storage = createMemoryStorage();
+    const res = await handleWorkerRequest(
+      { method: 'GET', pathname: '/api/health' },
+      { storage, jwtSecret },
+    );
     expect(res.status).toBe(200);
     expect((res.body as { ok: boolean; backend: string }).ok).toBe(true);
-    expect((res.body as { ok: boolean; backend: string }).backend).toBe('supabase');
+    expect((res.body as { ok: boolean; backend: string }).backend).toBe('cloudflare-d1');
   });
 
-  it('validates username format on /api/auth/check-username', async () => {
-    const bad = await handleApiRequest({
-      method: 'POST',
-      pathname: '/api/auth/check-username',
-      body: { username: 'bad@name' },
-    });
+  it('registers, prevents duplicate usernames, logs in by username or email, and runs a session', async () => {
+    const storage = createMemoryStorage();
+
+    const bad = await handleWorkerRequest(
+      { method: 'POST', pathname: '/api/auth/check-username', body: { username: 'bad@name' } },
+      { storage, jwtSecret },
+    );
     expect(bad.status).toBe(400);
-    expect((bad.body as { available: boolean }).available).toBe(false);
+
+    const reg = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: '/api/auth/register',
+        body: { username: 'alice', email: 'Alice@Example.com', password: 'password123' },
+      },
+      { storage, jwtSecret },
+    );
+    expect(reg.status).toBe(200);
+    const { token, user } = reg.body as { token: string; user: { id: string; username: string; email: string } };
+    expect(token).toBeTruthy();
+    expect(user.username).toBe('alice');
+    expect(user.email).toBe('alice@example.com');
+
+    // Duplicate username rejected
+    const dup = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: '/api/auth/register',
+        body: { username: 'Alice', email: 'other@example.com', password: 'password123' },
+      },
+      { storage, jwtSecret },
+    );
+    expect(dup.status).toBe(409);
+
+    // Login via username
+    const loginByName = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: '/api/auth/login',
+        body: { identifier: 'alice', password: 'password123' },
+      },
+      { storage, jwtSecret },
+    );
+    expect(loginByName.status).toBe(200);
+
+    // Wrong password rejected
+    const wrongPw = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: '/api/auth/login',
+        body: { identifier: 'alice@example.com', password: 'wrong' },
+      },
+      { storage, jwtSecret },
+    );
+    expect(wrongPw.status).toBe(401);
+
+    // Start CAT session
+    const startRes = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: '/api/lscale/sessions',
+        authHeader: `Bearer ${token}`,
+        body: { startingTier: 'elementary' },
+      },
+      { storage, jwtSecret },
+    );
+    expect(startRes.status).toBe(200);
+    const started = startRes.body as { session: { sessionId: string }; currentItem: { id: string; correctOption?: string } };
+    expect(started.currentItem.id).toBeTruthy();
+    expect(started.currentItem.correctOption).toBeUndefined();
+
+    // Submit answer
+    const ansRes = await handleWorkerRequest(
+      {
+        method: 'POST',
+        pathname: `/api/lscale/sessions/${started.session.sessionId}/answer`,
+        authHeader: `Bearer ${token}`,
+        body: { selectedOption: 'A', responseTimeMs: 2500 },
+      },
+      { storage, jwtSecret },
+    );
+    expect(ansRes.status).toBe(200);
   });
 
   it('blocks unauthenticated access to protected /api/lscale/sessions', async () => {
-    const res = await handleApiRequest({
-      method: 'GET',
-      pathname: '/api/lscale/sessions',
-    });
+    const storage = createMemoryStorage();
+    const res = await handleWorkerRequest(
+      { method: 'GET', pathname: '/api/lscale/sessions' },
+      { storage, jwtSecret },
+    );
     expect(res.status).toBe(401);
   });
 });

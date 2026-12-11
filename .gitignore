@@ -6,3 +6,6 @@ dist
 *.tsbuildinfo
 .vercel
 .env*
+.dev.vars
+.wrangler
+dist-worker
