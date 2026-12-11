@@ -103,6 +103,7 @@ export default function App() {
           }
         }
       }
+      const priorLexileHint = history[0]?.report?.readerLexile;
       const seed = Date.now() % 100000;
       const newSession = createCatSession(
         CLOZE_ITEM_BANK,
@@ -112,6 +113,7 @@ export default function App() {
           maxItems: 30,
           targetSemLexile: 70,
           recentAskedItemIds,
+          priorLexileHint,
         },
         seed,
       );

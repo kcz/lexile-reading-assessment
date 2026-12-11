@@ -9,6 +9,7 @@ import type {
 } from '../types.js';
 import {
   buildInitialPrior,
+  computeResponseWeight,
   itemFisherInformation,
   summarizePosterior,
   updatePosterior,
@@ -147,7 +148,10 @@ export function createCatSession(
     ...DEFAULT_CAT_CONFIG,
     ...partialConfig,
   };
-  const prior = buildInitialPrior(config.startingTier);
+  const { weights: prior, priorMean } = buildInitialPrior(
+    config.startingTier,
+    config.priorLexileHint,
+  );
   const { eapLexile, semLexile } = summarizePosterior(prior);
 
   const initialState: CatSessionState = {
@@ -155,6 +159,7 @@ export function createCatSession(
     config,
     status: 'in_progress',
     posteriorWeights: prior,
+    initialPriorMean: priorMean,
     estimatedLexile: eapLexile,
     semLexile,
     responses: [],
@@ -169,6 +174,39 @@ export function createCatSession(
     ...initialState,
     currentItemId: firstItem?.id ?? null,
   };
+}
+
+function canStopForConvergence(
+  state: CatSessionState,
+  responses: CatResponseRecord[],
+  estimatedLexile: number,
+  semLexile: number,
+): boolean {
+  if (semLexile > state.config.targetSemLexile) {
+    return false;
+  }
+
+  // Drift guard: if ability shifted >240L from initial prior (mismatched tier), require at least 20 items
+  const priorMean = state.initialPriorMean ?? estimatedLexile;
+  const driftedFar = Math.abs(estimatedLexile - priorMean) > 240;
+  const effectiveMinItems = driftedFar
+    ? Math.max(state.config.minItems, 20)
+    : state.config.minItems;
+
+  if (responses.length < effectiveMinItems) {
+    return false;
+  }
+
+  // Tail stability guard: ensure the last 4 responses have settled within a 60L window
+  const tail = responses.slice(-4).map((r) => r.lexileAfter);
+  if (tail.length === 4) {
+    const spread = Math.max(...tail) - Math.min(...tail);
+    if (spread > 60) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export function submitCatAnswer(
@@ -194,7 +232,11 @@ export function submitCatAnswer(
 
   const itemL = getItemDifficulty(currentItem);
   const isCorrect = selectedOption === currentItem.correctOption;
-  const nextPosterior = updatePosterior(state.posteriorWeights, itemL, isCorrect);
+  const { weight, isRapidGuess } = computeResponseWeight(
+    responseTimeMs,
+    currentItem.wordCount,
+  );
+  const nextPosterior = updatePosterior(state.posteriorWeights, itemL, isCorrect, weight);
   const { eapLexile, semLexile } = summarizePosterior(nextPosterior);
 
   const record: CatResponseRecord = {
@@ -206,6 +248,8 @@ export function submitCatAnswer(
     selectedOption,
     isCorrect,
     responseTimeMs,
+    isRapidGuess,
+    weightApplied: weight,
     lexileAfter: eapLexile,
     semAfter: semLexile,
   };
@@ -233,10 +277,7 @@ export function submitCatAnswer(
     };
   }
 
-  if (
-    nextResponses.length >= state.config.minItems &&
-    semLexile <= state.config.targetSemLexile
-  ) {
+  if (canStopForConvergence(baseUpdated, nextResponses, eapLexile, semLexile)) {
     return {
       ...baseUpdated,
       status: 'completed',

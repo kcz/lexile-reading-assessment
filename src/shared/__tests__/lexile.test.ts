@@ -14,9 +14,14 @@ import {
 import { getFrequencyCorpusStats, lookupWordLogFreq } from '../lexile/frequencyTable.js';
 import { CLOZE_ITEM_BANK } from '../lexile/itemBank.js';
 import {
+  buildInitialPrior,
+  computeResponseWeight,
   expectedComprehension,
   itemFisherInformation,
+  itemResponseProbability,
   lexileForTargetComprehension,
+  summarizePosterior,
+  updatePosterior,
 } from '../lexile/rasch.js';
 import { createMemoryStorage } from '../../worker/db.js';
 import { handleWorkerRequest } from '../../worker/router.js';
@@ -137,12 +142,43 @@ describe('Rasch 75% Matching Model & Calculator', () => {
     expect(hardComp).toBeLessThan(0.5);
   });
 
-  it('peaks Fisher information where comprehension probability is 50%', () => {
+  it('maximizes 3PL Fisher information near target ability and drops off at extremes', () => {
     const readerL = 700;
-    const infoAt700 = itemFisherInformation(readerL, 700);
-    const infoAtPeak = itemFisherInformation(readerL, Math.round(700 + 180 * Math.log(3)));
-    expect(infoAtPeak).toBeCloseTo(0.25, 3);
-    expect(infoAtPeak).toBeGreaterThan(infoAt700);
+    const infoNearTarget = itemFisherInformation(readerL, 795);
+    const infoTooHard = itemFisherInformation(readerL, 1250);
+    const infoTooEasy = itemFisherInformation(readerL, 200);
+    expect(infoNearTarget).toBeGreaterThan(infoTooHard);
+    expect(infoNearTarget).toBeGreaterThan(infoTooEasy);
+  });
+
+  it('applies 3PL guessing floor while preserving 75% at readerL === itemL', () => {
+    for (const level of [150, 500, 880, 1200]) {
+      expect(itemResponseProbability(level, level)).toBeCloseTo(0.75, 6);
+    }
+    const blindGuessProb = itemResponseProbability(150, 1200);
+    expect(blindGuessProb).toBeGreaterThanOrEqual(0.2);
+    expect(blindGuessProb).toBeLessThan(0.25);
+  });
+
+  it('dampens rapid-guess likelihood updates and guards mismatched-tier priors', () => {
+    const { weight: rapidW, isRapidGuess } = computeResponseWeight(400, 70);
+    expect(isRapidGuess).toBe(true);
+    expect(rapidW).toBeLessThan(0.3);
+
+    const { weight: normalW, isRapidGuess: isNormalRapid } = computeResponseWeight(6000, 70);
+    expect(isNormalRapid).toBe(false);
+    expect(normalW).toBe(1);
+
+    const { weights: prior } = buildInitialPrior('emergent');
+    const afterRapidCorrect = summarizePosterior(updatePosterior(prior, 900, true, rapidW));
+    const afterNormalCorrect = summarizePosterior(updatePosterior(prior, 900, true, normalW));
+    expect(afterRapidCorrect.eapLexile).toBeLessThan(afterNormalCorrect.eapLexile);
+
+    // Aligned hint is adopted; mismatched hint (e.g. parent's 1100L when testing emergent child) is ignored
+    const aligned = buildInitialPrior('elementary', 560);
+    expect(aligned.priorMean).toBe(560);
+    const mismatched = buildInitialPrior('emergent', 1100);
+    expect(mismatched.priorMean).toBe(160);
   });
 });
 
@@ -232,9 +268,10 @@ describe('CAT Adaptive Engine (15-30 Items)', () => {
     expect(Math.abs(high.readerLexile - 1080)).toBeLessThan(160);
   });
 
-  it('recovers upward when a strong reader starts from emergent tier', () => {
+  it('recovers upward when a strong reader starts from emergent tier and triggers drift guard (>=20 items)', () => {
     const recovered = runSimulatedCat(950, 'emergent');
     expect(recovered.readerLexile).toBeGreaterThan(750);
+    expect(recovered.totalItems).toBeGreaterThanOrEqual(20);
   });
 
   it('avoids repeating items across consecutive sessions at the same starting tier', () => {
@@ -350,17 +387,31 @@ describe('Cloudflare Worker Router, Auth & Session Lifecycle', () => {
     expect(started.currentItem.id).toBeTruthy();
     expect(started.currentItem.correctOption).toBeUndefined();
 
-    // Submit answer
+    // Submit rapid answer and verify item-stats telemetry
     const ansRes = await handleWorkerRequest(
       {
         method: 'POST',
         pathname: `/api/lscale/sessions/${started.session.sessionId}/answer`,
         authHeader: `Bearer ${token}`,
-        body: { selectedOption: 'A', responseTimeMs: 2500 },
+        body: { selectedOption: 'A', responseTimeMs: 400 },
       },
       { storage, jwtSecret },
     );
     expect(ansRes.status).toBe(200);
+
+    const statsRes = await handleWorkerRequest(
+      {
+        method: 'GET',
+        pathname: '/api/lscale/item-stats',
+        authHeader: `Bearer ${token}`,
+      },
+      { storage, jwtSecret },
+    );
+    expect(statsRes.status).toBe(200);
+    const statsBody = statsRes.body as { itemStats: Array<{ itemId: string; nResponses: number; rapidGuessCount: number }> };
+    expect(statsBody.itemStats.length).toBe(1);
+    expect(statsBody.itemStats[0].nResponses).toBe(1);
+    expect(statsBody.itemStats[0].rapidGuessCount).toBe(1);
   });
 
   it('blocks unauthenticated access to protected /api/lscale/sessions', async () => {

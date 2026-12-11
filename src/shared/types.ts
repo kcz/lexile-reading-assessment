@@ -72,6 +72,7 @@ export interface CatConfig {
   targetSemLexile: number;
   startingTier: StartingTier;
   recentAskedItemIds?: string[];
+  priorLexileHint?: number;
 }
 
 export interface CatResponseRecord {
@@ -83,6 +84,8 @@ export interface CatResponseRecord {
   selectedOption: OptionKey;
   isCorrect: boolean;
   responseTimeMs: number;
+  isRapidGuess?: boolean;
+  weightApplied?: number;
   lexileAfter: number;
   semAfter: number;
 }
@@ -94,6 +97,7 @@ export interface CatSessionState {
   config: CatConfig;
   status: 'in_progress' | 'completed';
   posteriorWeights: number[];
+  initialPriorMean: number;
   estimatedLexile: number;
   semLexile: number;
   responses: CatResponseRecord[];

@@ -210,6 +210,11 @@ export async function handleWorkerRequest(
         }
       }
 
+      // Use latest completed session's readerLexile as an informative prior hint
+      // (buildInitialPrior only adopts it when consistent with the chosen startingTier)
+      const latestWithScore = recentSessions.find((s) => typeof s.readerLexile === 'number');
+      const priorLexileHint = latestWithScore?.readerLexile ?? undefined;
+
       const state = createCatSession(
         CLOZE_ITEM_BANK,
         {
@@ -218,6 +223,7 @@ export async function handleWorkerRequest(
           maxItems: 30,
           targetSemLexile: 70,
           recentAskedItemIds,
+          priorLexileHint,
         },
         seed,
       );
@@ -272,6 +278,7 @@ export async function handleWorkerRequest(
       );
 
       const report = nextState.status === 'completed' ? buildLexileReport(nextState) : null;
+      const latestRecord = nextState.responses[nextState.responses.length - 1];
       await storage.updateSession({
         ...row,
         status: nextState.status,
@@ -282,6 +289,17 @@ export async function handleWorkerRequest(
         totalItems: nextState.responses.length,
         completedAt: nextState.completedAt ?? null,
       });
+
+      if (latestRecord) {
+        await storage.recordItemAttempt({
+          itemId: latestRecord.itemId,
+          selectedOption: latestRecord.selectedOption,
+          isCorrect: latestRecord.isCorrect,
+          isRapidGuess: Boolean(latestRecord.isRapidGuess),
+          responseTimeMs: latestRecord.responseTimeMs,
+          updatedAt: new Date().toISOString(),
+        });
+      }
 
       const nextItem = nextState.currentItemId
         ? CLOZE_ITEM_BANK.find((i) => i.id === nextState.currentItemId) ?? null
@@ -343,6 +361,11 @@ export async function handleWorkerRequest(
       const sessionId = deleteMatch[1];
       await storage.deleteSession(sessionId, claims.sub);
       return { status: 200, body: { ok: true } };
+    }
+
+    if (pathname === '/api/lscale/item-stats' && method === 'GET') {
+      const stats = await storage.listItemStats();
+      return { status: 200, body: { itemStats: stats } };
     }
 
     return { status: 404, body: { error: `Not found: ${method} ${pathname}` } };

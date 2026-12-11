@@ -1,4 +1,24 @@
-import type { CatSessionState, LexileReport, StartingTier } from '../shared/types.js';
+import type { CatSessionState, LexileReport, OptionKey, StartingTier } from '../shared/types.js';
+
+export interface ItemStatsRow {
+  itemId: string;
+  nResponses: number;
+  correctCount: number;
+  pValue: number;
+  distractorCounts: Record<OptionKey, number>;
+  rapidGuessCount: number;
+  avgTimeMs: number;
+  updatedAt: string;
+}
+
+export interface ItemAttemptRecord {
+  itemId: string;
+  selectedOption: OptionKey;
+  isCorrect: boolean;
+  isRapidGuess: boolean;
+  responseTimeMs: number;
+  updatedAt: string;
+}
 
 export interface StoredUser {
   id: string;
@@ -34,6 +54,8 @@ export interface WorkerStorage {
   getSessionById(sessionId: string, userId: string): Promise<StoredSessionRow | null>;
   updateSession(row: StoredSessionRow): Promise<void>;
   deleteSession(sessionId: string, userId: string): Promise<void>;
+  recordItemAttempt(attempt: ItemAttemptRecord): Promise<void>;
+  listItemStats(): Promise<ItemStatsRow[]>;
 }
 
 export function createD1Storage(db: D1Database): WorkerStorage {
@@ -253,6 +275,66 @@ export function createD1Storage(db: D1Database): WorkerStorage {
         .bind(sessionId, userId)
         .run();
     },
+
+    async recordItemAttempt(attempt: ItemAttemptRecord) {
+      const a = attempt.selectedOption === 'A' ? 1 : 0;
+      const b = attempt.selectedOption === 'B' ? 1 : 0;
+      const c = attempt.selectedOption === 'C' ? 1 : 0;
+      const d = attempt.selectedOption === 'D' ? 1 : 0;
+      const correct = attempt.isCorrect ? 1 : 0;
+      const rapid = attempt.isRapidGuess ? 1 : 0;
+      const timeMs = Math.max(0, Math.min(600_000, Math.round(attempt.responseTimeMs)));
+
+      await db
+        .prepare(
+          `INSERT INTO item_stats (item_id, n_responses, correct_count, count_a, count_b, count_c, count_d, rapid_guess_count, sum_time_ms, updated_at)
+           VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET
+             n_responses = n_responses + 1,
+             correct_count = correct_count + excluded.correct_count,
+             count_a = count_a + excluded.count_a,
+             count_b = count_b + excluded.count_b,
+             count_c = count_c + excluded.count_c,
+             count_d = count_d + excluded.count_d,
+             rapid_guess_count = rapid_guess_count + excluded.rapid_guess_count,
+             sum_time_ms = sum_time_ms + excluded.sum_time_ms,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(attempt.itemId, correct, a, b, c, d, rapid, timeMs, attempt.updatedAt)
+        .run();
+    },
+
+    async listItemStats() {
+      const { results } = await db
+        .prepare(
+          `SELECT item_id, n_responses, correct_count, count_a, count_b, count_c, count_d, rapid_guess_count, sum_time_ms, updated_at
+           FROM item_stats
+           ORDER BY n_responses DESC`,
+        )
+        .all<{
+          item_id: string;
+          n_responses: number;
+          correct_count: number;
+          count_a: number;
+          count_b: number;
+          count_c: number;
+          count_d: number;
+          rapid_guess_count: number;
+          sum_time_ms: number;
+          updated_at: string;
+        }>();
+
+      return (results ?? []).map((r) => ({
+        itemId: r.item_id,
+        nResponses: r.n_responses,
+        correctCount: r.correct_count,
+        pValue: r.n_responses > 0 ? Number((r.correct_count / r.n_responses).toFixed(3)) : 0,
+        distractorCounts: { A: r.count_a, B: r.count_b, C: r.count_c, D: r.count_d },
+        rapidGuessCount: r.rapid_guess_count,
+        avgTimeMs: r.n_responses > 0 ? Math.round(r.sum_time_ms / r.n_responses) : 0,
+        updatedAt: r.updated_at,
+      }));
+    },
   };
 }
 
@@ -262,6 +344,7 @@ export function createD1Storage(db: D1Database): WorkerStorage {
 export function createMemoryStorage(): WorkerStorage {
   const users = new Map<string, StoredUser>();
   const sessions = new Map<string, StoredSessionRow>();
+  const itemStats = new Map<string, ItemStatsRow & { sumTimeMs: number }>();
 
   return {
     async ping() {},
@@ -324,6 +407,31 @@ export function createMemoryStorage(): WorkerStorage {
       if (existing && existing.userId === userId) {
         sessions.delete(sessionId);
       }
+    },
+    async recordItemAttempt(attempt: ItemAttemptRecord) {
+      const cur = itemStats.get(attempt.itemId) ?? {
+        itemId: attempt.itemId,
+        nResponses: 0,
+        correctCount: 0,
+        pValue: 0,
+        distractorCounts: { A: 0, B: 0, C: 0, D: 0 },
+        rapidGuessCount: 0,
+        avgTimeMs: 0,
+        sumTimeMs: 0,
+        updatedAt: attempt.updatedAt,
+      };
+      cur.nResponses += 1;
+      if (attempt.isCorrect) cur.correctCount += 1;
+      cur.distractorCounts[attempt.selectedOption] += 1;
+      if (attempt.isRapidGuess) cur.rapidGuessCount += 1;
+      cur.sumTimeMs += Math.max(0, Math.min(600_000, Math.round(attempt.responseTimeMs)));
+      cur.pValue = Number((cur.correctCount / cur.nResponses).toFixed(3));
+      cur.avgTimeMs = Math.round(cur.sumTimeMs / cur.nResponses);
+      cur.updatedAt = attempt.updatedAt;
+      itemStats.set(attempt.itemId, cur);
+    },
+    async listItemStats() {
+      return Array.from(itemStats.values()).map(({ sumTimeMs: _omit, ...rest }) => rest);
     },
   };
 }
