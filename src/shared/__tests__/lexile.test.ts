@@ -147,8 +147,10 @@ describe('Rasch 75% Matching Model & Calculator', () => {
 });
 
 describe('Item Bank & Book Map Integrity', () => {
-  it('contains 50 calibrated Cloze items across 5 bands with monotonic band averages', () => {
-    expect(CLOZE_ITEM_BANK.length).toBe(50);
+  it('contains 150 calibrated Cloze items across 5 bands with unique IDs and monotonic band averages', () => {
+    expect(CLOZE_ITEM_BANK.length).toBe(150);
+    const uniqueIds = new Set(CLOZE_ITEM_BANK.map((i) => i.id));
+    expect(uniqueIds.size).toBe(150);
 
     const avgByBand: Record<string, number> = {};
     for (const band of [
@@ -159,14 +161,15 @@ describe('Item Bank & Book Map Integrity', () => {
       'B5_ACADEMIC',
     ] as const) {
       const items = CLOZE_ITEM_BANK.filter((i) => i.band === band);
-      expect(items.length).toBe(10);
-      expect(items.filter((i) => i.genre === 'literature').length).toBe(5);
-      expect(items.filter((i) => i.genre === 'expository').length).toBe(5);
+      expect(items.length).toBe(30);
+      expect(items.filter((i) => i.genre === 'literature').length).toBe(15);
+      expect(items.filter((i) => i.genre === 'expository').length).toBe(15);
 
       for (const item of items) {
         expect(item.options.length).toBe(4);
         expect(['A', 'B', 'C', 'D']).toContain(item.correctOption);
         expect(item.wordCount).toBeGreaterThan(15);
+        expect(item.promptSentence).toContain('_____');
       }
       avgByBand[band] = items.reduce((s, i) => s + i.theoreticalLexile, 0) / items.length;
     }
@@ -232,6 +235,33 @@ describe('CAT Adaptive Engine (15-30 Items)', () => {
   it('recovers upward when a strong reader starts from emergent tier', () => {
     const recovered = runSimulatedCat(950, 'emergent');
     expect(recovered.readerLexile).toBeGreaterThan(750);
+  });
+
+  it('avoids repeating items across consecutive sessions at the same starting tier', () => {
+    function runWithHistory(recentAskedItemIds: string[]) {
+      let state = createCatSession(
+        CLOZE_ITEM_BANK,
+        { startingTier: 'elementary', minItems: 15, maxItems: 30, targetSemLexile: 70, recentAskedItemIds },
+        123,
+      );
+      let step = 0;
+      while (state.status === 'in_progress' && state.currentItemId) {
+        const item = CLOZE_ITEM_BANK.find((i) => i.id === state.currentItemId)!;
+        const prob = expectedComprehension(600, item.theoreticalLexile);
+        const threshold = ((step * 37 + 13) % 100) / 100;
+        const wrongOpt = item.options.find((o) => o.id !== item.correctOption)!.id;
+        const chosen = prob >= threshold ? item.correctOption : wrongOpt;
+        state = submitCatAnswer(state, CLOZE_ITEM_BANK, chosen, 3000, 123);
+        step += 1;
+      }
+      return state;
+    }
+
+    const first = runWithHistory([]);
+    const second = runWithHistory(first.askedItemIds);
+    const firstSet = new Set(first.askedItemIds);
+    const overlap = second.askedItemIds.filter((id) => firstSet.has(id));
+    expect(overlap.length).toBe(0);
   });
 });
 

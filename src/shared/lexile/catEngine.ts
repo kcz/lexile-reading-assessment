@@ -73,16 +73,35 @@ export function selectNextItem(
   const available = items.filter((item) => !askedSet.has(item.id));
   if (available.length === 0) return null;
 
+  // Cross-session deduplication: prefer items not seen in recent sessions
+  // as long as at least one informative unseen candidate exists near the reader's level.
+  const recentIds = state.recentAskedItemIds ?? [];
+  const recentOrder = new Map<string, number>();
+  recentIds.forEach((id, idx) => {
+    if (!recentOrder.has(id)) recentOrder.set(id, idx);
+  });
+
+  const unseen = available.filter((item) => !recentOrder.has(item.id));
+  const informativeUnseen = unseen.filter(
+    (item) => itemFisherInformation(state.estimatedLexile, getItemDifficulty(item)) >= 0.08,
+  );
+  let basePool = available;
+  if (informativeUnseen.length > 0) {
+    basePool = informativeUnseen;
+  } else if (unseen.length > 0) {
+    basePool = unseen;
+  }
+
   // Content balancing: maintain Literature / Expository balance
   const litCount = state.responses.filter((r) => r.genre === 'literature').length;
   const expCount = state.responses.filter((r) => r.genre === 'expository').length;
 
-  let pool = available;
+  let pool = basePool;
   if (litCount - expCount >= 2) {
-    const expPool = available.filter((i) => i.genre === 'expository');
+    const expPool = basePool.filter((i) => i.genre === 'expository');
     if (expPool.length > 0) pool = expPool;
   } else if (expCount - litCount >= 2) {
-    const litPool = available.filter((i) => i.genre === 'literature');
+    const litPool = basePool.filter((i) => i.genre === 'literature');
     if (litPool.length > 0) pool = litPool;
   }
 
@@ -102,14 +121,20 @@ export function selectNextItem(
       count > 0 && count <= 3 && targetL !== state.estimatedLexile
         ? 1 / (1 + Math.abs(itemL - targetL) / 120)
         : itemFisherInformation(state.estimatedLexile, itemL);
-    return { item, score: info };
+    // If all unseen items are exhausted and we fell back to seen items, prefer least recently seen
+    const recencyPenalty = recentOrder.has(item.id)
+      ? 1 / (recentOrder.get(item.id)! + 2)
+      : 0;
+    return { item, score: info - recencyPenalty * 0.05 };
   });
 
   scored.sort((a, b) => b.score - a.score);
 
-  // Exposure control: pick deterministically from top 2 candidates
-  const topCandidates = scored.slice(0, Math.min(2, scored.length));
-  const pickIdx = Math.abs(seed + state.responses.length * 7) % topCandidates.length;
+  // Exposure control: rotate across top 3 near-optimal candidates
+  const bestScore = scored[0].score;
+  const nearOptimal = scored.filter((s) => s.score >= bestScore * 0.85).slice(0, 3);
+  const topCandidates = nearOptimal.length > 0 ? nearOptimal : scored.slice(0, 1);
+  const pickIdx = Math.abs(seed + state.responses.length * 13) % topCandidates.length;
   return topCandidates[pickIdx].item;
 }
 
@@ -134,6 +159,7 @@ export function createCatSession(
     semLexile,
     responses: [],
     askedItemIds: [],
+    recentAskedItemIds: partialConfig.recentAskedItemIds ?? [],
     currentItemId: null,
     startedAt: new Date().toISOString(),
   };

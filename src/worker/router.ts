@@ -196,6 +196,20 @@ export async function handleWorkerRequest(
       const payload = (body ?? {}) as { startingTier?: StartingTier };
       const startingTier: StartingTier = payload.startingTier ?? 'elementary';
       const seed = crypto.getRandomValues(new Uint32Array(1))[0] % 100000;
+
+      // Gather recently asked item IDs from up to 5 latest completed sessions
+      const recentSessions = await storage.listCompletedSessions(claims.sub, 5);
+      const recentAskedItemIds: string[] = [];
+      const seenRecent = new Set<string>();
+      for (const s of recentSessions) {
+        for (const id of s.state.askedItemIds ?? []) {
+          if (!seenRecent.has(id)) {
+            seenRecent.add(id);
+            recentAskedItemIds.push(id);
+          }
+        }
+      }
+
       const state = createCatSession(
         CLOZE_ITEM_BANK,
         {
@@ -203,6 +217,7 @@ export async function handleWorkerRequest(
           minItems: 15,
           maxItems: 30,
           targetSemLexile: 70,
+          recentAskedItemIds,
         },
         seed,
       );

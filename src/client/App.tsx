@@ -92,7 +92,17 @@ export default function App() {
         return;
       }
 
-      // Local CAT fallback / guest mode
+      // Local CAT fallback / guest mode (avoid repeating recent local items too)
+      const recentAskedItemIds: string[] = [];
+      const seenLocal = new Set<string>();
+      for (const h of history.slice(0, 5)) {
+        for (const r of h.responses ?? []) {
+          if (!seenLocal.has(r.itemId)) {
+            seenLocal.add(r.itemId);
+            recentAskedItemIds.push(r.itemId);
+          }
+        }
+      }
       const seed = Date.now() % 100000;
       const newSession = createCatSession(
         CLOZE_ITEM_BANK,
@@ -101,6 +111,7 @@ export default function App() {
           minItems: 15,
           maxItems: 30,
           targetSemLexile: 70,
+          recentAskedItemIds,
         },
         seed,
       );

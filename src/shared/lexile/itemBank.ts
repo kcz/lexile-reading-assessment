@@ -1,7 +1,9 @@
 import type { ClozeItem } from '../types.js';
 import { analyzeText } from './analyzer.js';
 import { HIGH_BAND_ITEM_SEEDS } from './itemsHigh.js';
+import { HIGH_BAND_EXTRA_SEEDS } from './itemsHighExtra.js';
 import { LOW_BAND_ITEM_SEEDS, type RawClozeItemSeed } from './itemsLow.js';
+import { LOW_BAND_EXTRA_SEEDS } from './itemsLowExtra.js';
 
 function calibrateSeed(seed: RawClozeItemSeed): ClozeItem {
   const analysis = analyzeText(seed.passage, {
@@ -23,5 +25,7 @@ function calibrateSeed(seed: RawClozeItemSeed): ClozeItem {
 
 export const CLOZE_ITEM_BANK: ClozeItem[] = [
   ...LOW_BAND_ITEM_SEEDS,
+  ...LOW_BAND_EXTRA_SEEDS,
   ...HIGH_BAND_ITEM_SEEDS,
+  ...HIGH_BAND_EXTRA_SEEDS,
 ].map(calibrateSeed);

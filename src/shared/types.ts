@@ -71,6 +71,7 @@ export interface CatConfig {
   maxItems: number;
   targetSemLexile: number;
   startingTier: StartingTier;
+  recentAskedItemIds?: string[];
 }
 
 export interface CatResponseRecord {
@@ -97,6 +98,7 @@ export interface CatSessionState {
   semLexile: number;
   responses: CatResponseRecord[];
   askedItemIds: string[];
+  recentAskedItemIds?: string[];
   currentItemId: string | null;
   stopReason?: CatStopReason;
   startedAt: string;
